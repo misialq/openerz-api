@@ -3,11 +3,25 @@ import requests
 from datetime import datetime, timedelta
 
 
+class OpenERZError(Exception):
+    """Base class for errors raised by the OpenERZ connector."""
+
+
+class OpenERZConnectionError(OpenERZError):
+    """The request to the OpenERZ API failed, for example because of a timeout."""
+
+
+class OpenERZResponseError(OpenERZError):
+    """The OpenERZ API returned an error status or an invalid response."""
+
+
 class OpenERZConnector:
     """A simple connector to interact with OpenERZ API."""
 
     BASE_URL = "https://openerz.metaodi.ch"
     STATION_MATERIALS = {"glass", "oil", "metal", "textile"}
+    # Seconds to wait for the OpenERZ API to connect and to respond
+    REQUEST_TIMEOUT = 10
 
     def __init__(self, zip_code=None, waste_type=None, region=None, area=None):
         """Initialize the API connector.
@@ -75,7 +89,12 @@ class OpenERZConnector:
 
     @classmethod
     def fetch_json_result(cls, path, endpoint_name, params=None):
-        """Fetch a JSON endpoint and return its result list."""
+        """Fetch a JSON endpoint and return its result list.
+
+        Raises:
+        OpenERZConnectionError: If the request fails or times out.
+        OpenERZResponseError: If the API returns an error status or invalid JSON.
+        """
 
         headers = {"accept": "application/json"}
         filtered_params = None
@@ -86,27 +105,31 @@ class OpenERZConnector:
             if not filtered_params:
                 filtered_params = None
         url = f"{cls.BASE_URL}{path}"
-        logger = logging.getLogger(__name__)
 
         try:
-            response = requests.get(url, params=filtered_params, headers=headers)
-        except requests.exceptions.RequestException as connection_error:
-            logger.error(
-                "RequestException while making request to OpenERZ %s: %s",
-                endpoint_name,
-                connection_error,
+            response = requests.get(
+                url,
+                params=filtered_params,
+                headers=headers,
+                timeout=cls.REQUEST_TIMEOUT,
             )
-            return None
+        except requests.exceptions.RequestException as connection_error:
+            raise OpenERZConnectionError(
+                f"Request to OpenERZ {endpoint_name} failed: {connection_error}"
+            ) from connection_error
 
         if not response.ok:
-            logger.warning(
-                "Request to OpenERZ %s was not successful. Status code: %d",
-                endpoint_name,
-                response.status_code,
+            raise OpenERZResponseError(
+                f"Request to OpenERZ {endpoint_name} was not successful. "
+                f"Status code: {response.status_code}"
             )
-            return None
 
-        response_json = response.json()
+        try:
+            response_json = response.json()
+        except ValueError as parse_error:
+            raise OpenERZResponseError(
+                f"Invalid response from OpenERZ {endpoint_name}: {parse_error}"
+            ) from parse_error
         return response_json.get("result", [])
 
     @classmethod
@@ -201,31 +224,47 @@ class OpenERZConnector:
         return True
 
     def make_api_request(self):
-        """Construct a request and send it to the OpenERZ API."""
+        """Construct a request and send it to the OpenERZ API.
+
+        Raises:
+        OpenERZConnectionError: If the request fails or times out.
+        """
 
         headers = {"accept": "application/json"}
         payload = self.build_calendar_payload()
         url = f"{self.BASE_URL}/api/calendar.json"
 
+        # Never leave the response of an earlier request behind
+        self.last_api_response = None
         try:
-            self.last_api_response = requests.get(url, params=payload, headers=headers)
-        except requests.exceptions.RequestException as connection_error:
-            self.logger.error(
-                "RequestException while making request to OpenERZ: %s", connection_error
+            self.last_api_response = requests.get(
+                url, params=payload, headers=headers, timeout=self.REQUEST_TIMEOUT
             )
+        except requests.exceptions.RequestException as connection_error:
+            raise OpenERZConnectionError(
+                f"Request to OpenERZ failed: {connection_error}"
+            ) from connection_error
 
     def parse_api_response(self):
         """Parse the JSON response received from the OpenERZ API
-        and return a date of the next pickup."""
+        and return a date of the next pickup.
+
+        Raises:
+        OpenERZResponseError: If the API returned an error status or invalid JSON.
+        """
 
         if not self.last_api_response.ok:
-            self.logger.warning(
-                "Last request to OpenERZ was not successful. Status code: %d",
-                self.last_api_response.status_code,
+            raise OpenERZResponseError(
+                "Last request to OpenERZ was not successful. "
+                f"Status code: {self.last_api_response.status_code}"
             )
-            return None
 
-        response_json = self.last_api_response.json()
+        try:
+            response_json = self.last_api_response.json()
+        except ValueError as parse_error:
+            raise OpenERZResponseError(
+                f"Invalid response from OpenERZ: {parse_error}"
+            ) from parse_error
         if response_json["_metadata"]["total_count"] == 0:
             self.logger.warning("Request to OpenERZ returned no results.")
             return None
@@ -245,6 +284,14 @@ class OpenERZConnector:
 
         Args:
         day_offset (int): difference in days between start and end date of the request
+
+        Returns:
+        str | None: the date of the next pickup, or None if there is no
+            matching pickup.
+
+        Raises:
+        OpenERZConnectionError: If the request fails or times out.
+        OpenERZResponseError: If the API returns an error status or invalid JSON.
         """
 
         self.update_start_date()
