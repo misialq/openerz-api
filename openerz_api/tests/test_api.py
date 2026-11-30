@@ -4,7 +4,11 @@ from unittest.mock import patch
 import pytest
 from requests.exceptions import RequestException
 from testfixtures import LogCapture
-from openerz_api.main import OpenERZConnector
+from openerz_api.main import (
+    OpenERZConnectionError,
+    OpenERZConnector,
+    OpenERZResponseError,
+)
 
 MOCK_DATETIME = datetime(
     year=2019, month=12, day=10, hour=11, minute=15, second=0, microsecond=0
@@ -153,6 +157,7 @@ def test_sensor_make_api_request():
             assert used_args[0] == expected_url
             assertDictEqual(used_kwargs["headers"], expected_headers)
             assertDictEqual(used_kwargs["params"], expected_payload)
+            assert used_kwargs["timeout"] == 10
 
 
 def test_sensor_make_api_request_region_only():
@@ -212,7 +217,7 @@ def test_sensor_make_api_request_with_area():
 
 
 def test_sensor_make_api_request_connection_error():
-    """Test making API requests."""
+    """Test a failed request raises and leaves no earlier response behind."""
     mock_datetime, zip_code, waste_type = setup_method()
     with patch("openerz_api.main.requests.get") as patched_get:
         patched_get.side_effect = RequestException("Connection timed out")
@@ -220,17 +225,22 @@ def test_sensor_make_api_request_connection_error():
             patched_time.now.return_value = mock_datetime
             test_openerz = OpenERZConnector(zip_code, waste_type)
             test_openerz.end_date = mock_datetime.replace(year=2020, month=1, day=10)
-            with LogCapture() as captured_logs:
+            test_openerz.last_api_response = MockAPIResponse(True, 200, {})
+            with pytest.raises(
+                OpenERZConnectionError,
+                match="Request to OpenERZ failed: Connection timed out",
+            ):
                 test_openerz.make_api_request()
-                captured_logs.check_present(
-                    (
-                        "openerz_api.main",
-                        "ERROR",
-                        "RequestException while making request to "
-                        "OpenERZ: Connection timed out",
-                    ),
-                    order_matters=False,
-                )
+            assert test_openerz.last_api_response is None
+
+
+def test_find_next_pickup_connection_error():
+    """Test find_next_pickup raises when the request fails."""
+    with patch("openerz_api.main.requests.get") as patched_get:
+        patched_get.side_effect = RequestException("Connection timed out")
+        test_openerz = OpenERZConnector(1234, "glass")
+        with pytest.raises(OpenERZConnectionError):
+            test_openerz.find_next_pickup()
 
 
 def test_list_types():
@@ -271,40 +281,56 @@ def test_list_types_with_region():
 
 
 def test_list_types_not_ok():
-    """Test handling an erroneous parameter endpoint response."""
+    """Test an erroneous parameter endpoint response raises."""
     with patch("openerz_api.main.requests.get") as patched_get:
         patched_get.return_value = MockAPIResponse(False, 404, {"result": []})
 
-        with LogCapture() as captured_logs:
-            types = OpenERZConnector.list_types()
-            assert types is None
-            captured_logs.check_present(
-                (
-                    "openerz_api.main",
-                    "WARNING",
-                    "Request to OpenERZ parameter endpoint types was not successful. "
-                    "Status code: 404",
-                )
-            )
+        with pytest.raises(
+            OpenERZResponseError,
+            match="Request to OpenERZ parameter endpoint types was not successful. "
+            "Status code: 404",
+        ):
+            OpenERZConnector.list_types()
 
 
 def test_list_types_connection_error():
-    """Test handling parameter endpoint connection errors."""
+    """Test a parameter endpoint connection error raises."""
     with patch("openerz_api.main.requests.get") as patched_get:
         patched_get.side_effect = RequestException("Connection timed out")
 
-        with LogCapture() as captured_logs:
-            types = OpenERZConnector.list_types()
-            assert types is None
-            captured_logs.check_present(
-                (
-                    "openerz_api.main",
-                    "ERROR",
-                    "RequestException while making request to OpenERZ parameter "
-                    "endpoint types: Connection timed out",
-                ),
-                order_matters=False,
-            )
+        with pytest.raises(
+            OpenERZConnectionError,
+            match="Request to OpenERZ parameter endpoint types failed: "
+            "Connection timed out",
+        ):
+            OpenERZConnector.list_types()
+
+
+def test_list_types_invalid_json():
+    """Test a parameter endpoint response that is not JSON raises."""
+
+    class InvalidJSONResponse(MockAPIResponse):
+        def json(self):
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    with patch("openerz_api.main.requests.get") as patched_get:
+        patched_get.return_value = InvalidJSONResponse(True, 200, None)
+
+        with pytest.raises(
+            OpenERZResponseError,
+            match="Invalid response from OpenERZ parameter endpoint types",
+        ):
+            OpenERZConnector.list_types()
+
+
+def test_fetch_json_result_timeout():
+    """Test requests to the endpoints use the request timeout."""
+    with patch("openerz_api.main.requests.get") as patched_get:
+        patched_get.return_value = MockAPIResponse(True, 200, {"result": []})
+
+        OpenERZConnector.list_regions()
+
+        assert patched_get.call_args.kwargs["timeout"] == 10
 
 
 def test_list_regions():
@@ -328,21 +354,16 @@ def test_list_regions():
 
 
 def test_list_regions_not_ok():
-    """Test handling an erroneous regions response."""
+    """Test an erroneous regions response raises."""
     with patch("openerz_api.main.requests.get") as patched_get:
-        patched_get.return_value = MockAPIResponse(False, 404, {"result": []})
+        patched_get.return_value = MockAPIResponse(False, 500, {"result": []})
 
-        with LogCapture() as captured_logs:
-            regions = OpenERZConnector.list_regions()
-            assert regions is None
-            captured_logs.check_present(
-                (
-                    "openerz_api.main",
-                    "WARNING",
-                    "Request to OpenERZ parameter endpoint regions was not successful. "
-                    "Status code: 404",
-                )
-            )
+        with pytest.raises(
+            OpenERZResponseError,
+            match="Request to OpenERZ parameter endpoint regions was not "
+            "successful. Status code: 500",
+        ):
+            OpenERZConnector.list_regions()
 
 
 def test_list_areas():
@@ -395,21 +416,16 @@ def test_list_areas_with_region():
 
 
 def test_list_areas_not_ok():
-    """Test handling an erroneous areas response."""
+    """Test an erroneous areas response raises."""
     with patch("openerz_api.main.requests.get") as patched_get:
         patched_get.return_value = MockAPIResponse(False, 404, {"result": []})
 
-        with LogCapture() as captured_logs:
-            areas = OpenERZConnector.list_areas()
-            assert areas is None
-            captured_logs.check_present(
-                (
-                    "openerz_api.main",
-                    "WARNING",
-                    "Request to OpenERZ parameter endpoint areas was not successful. "
-                    "Status code: 404",
-                )
-            )
+        with pytest.raises(
+            OpenERZResponseError,
+            match="Request to OpenERZ parameter endpoint areas was not successful. "
+            "Status code: 404",
+        ):
+            OpenERZConnector.list_areas()
 
 
 def test_list_stations():
@@ -493,40 +509,28 @@ def test_list_stations_with_invalid_material():
 
 
 def test_list_stations_not_ok():
-    """Test handling an erroneous stations response."""
+    """Test an erroneous stations response raises."""
     with patch("openerz_api.main.requests.get") as patched_get:
         patched_get.return_value = MockAPIResponse(False, 404, {"result": []})
 
-        with LogCapture() as captured_logs:
-            stations = OpenERZConnector.list_stations()
-            assert stations is None
-            captured_logs.check_present(
-                (
-                    "openerz_api.main",
-                    "WARNING",
-                    "Request to OpenERZ stations endpoint was not successful. "
-                    "Status code: 404",
-                )
-            )
+        with pytest.raises(
+            OpenERZResponseError,
+            match="Request to OpenERZ stations endpoint was not successful. "
+            "Status code: 404",
+        ):
+            OpenERZConnector.list_stations()
 
 
 def test_list_stations_connection_error():
-    """Test handling stations endpoint connection errors."""
+    """Test a stations endpoint connection error raises."""
     with patch("openerz_api.main.requests.get") as patched_get:
         patched_get.side_effect = RequestException("Connection timed out")
 
-        with LogCapture() as captured_logs:
-            stations = OpenERZConnector.list_stations()
-            assert stations is None
-            captured_logs.check_present(
-                (
-                    "openerz_api.main",
-                    "ERROR",
-                    "RequestException while making request to OpenERZ stations "
-                    "endpoint: Connection timed out",
-                ),
-                order_matters=False,
-            )
+        with pytest.raises(
+            OpenERZConnectionError,
+            match="Request to OpenERZ stations endpoint failed: Connection timed out",
+        ):
+            OpenERZConnector.list_stations()
 
 
 def test_sensor_parse_api_response_ok():
@@ -750,24 +754,30 @@ def test_sensor_parse_api_response_wrong_area():
 
 
 def test_sensor_parse_api_response_not_ok():
-    """Test handling of an erroneous API response."""
+    """Test an erroneous API response raises."""
     mock_datetime, zip_code, waste_type = setup_method()
     with patch("openerz_api.main.datetime") as patched_time:
         patched_time.now.return_value = mock_datetime
         test_openerz = OpenERZConnector(zip_code, waste_type)
         test_openerz.end_date = mock_datetime.replace(year=2020, month=1, day=10)
+        test_openerz.last_api_response = MockAPIResponse(False, 404, {"result": [{}]})
 
-        response_data = {"result": [{}]}
+        with pytest.raises(
+            OpenERZResponseError,
+            match="Last request to OpenERZ was not successful. Status code: 404",
+        ):
+            test_openerz.parse_api_response()
 
-        with LogCapture() as captured_logs:
-            test_openerz.last_api_response = MockAPIResponse(False, 404, response_data)
 
-            test_pickup_date = test_openerz.parse_api_response()
-            assert test_pickup_date is None
-            captured_logs.check_present(
-                (
-                    "openerz_api.main",
-                    "WARNING",
-                    "Last request to OpenERZ was not successful. Status code: 404",
-                )
-            )
+def test_sensor_parse_api_response_invalid_json():
+    """Test an API response that is not JSON raises."""
+
+    class InvalidJSONResponse(MockAPIResponse):
+        def json(self):
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    test_openerz = OpenERZConnector(1234, "glass")
+    test_openerz.last_api_response = InvalidJSONResponse(True, 200, None)
+
+    with pytest.raises(OpenERZResponseError, match="Invalid response from OpenERZ"):
+        test_openerz.parse_api_response()

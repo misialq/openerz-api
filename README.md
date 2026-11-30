@@ -23,3 +23,22 @@ next_pickup = connector.find_next_pickup(day_offset=15)
 # list recycling stations matching a filter
 stations = OpenERZConnector.list_stations(region="zurich", materials=["glass"])
 ```
+
+#### Errors
+
+Each request uses a connect and read timeout of `OpenERZConnector.REQUEST_TIMEOUT` seconds (10 by default, passed to `requests` as `timeout`).
+When a request fails, the connector raises an `OpenERZError`:
+
+- `OpenERZConnectionError` if the API cannot be reached or does not answer in time.
+- `OpenERZResponseError` if the API returns an error status or an invalid response.
+
+`find_next_pickup` returns `None` when there is no pickup in the requested period, or when the next pickup returned by the API does not match the configured zip, region, area, or waste type.
+
+```
+from openerz_api.main import OpenERZConnector, OpenERZError
+
+try:
+    next_pickup = connector.find_next_pickup(day_offset=15)
+except OpenERZError as err:
+    print(f"Could not get the next pickup: {err}")
+```
